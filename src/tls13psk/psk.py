@@ -58,18 +58,28 @@ def hkdf_expand_label(secret, label, context, length):
     """TLS 1.3 style expansion: length word, label prefix and context."""
     if not isinstance(length, int) or isinstance(length, bool) or length < 1:
         raise ValueError(ERROR)
+    if length > 0xFFFF:
+        raise ValueError(ERROR)
+    label = bytes(label)
+    context = bytes(context)
+    if len(label) + 6 > 0xFF or len(context) > 0xFF:
+        raise ValueError(ERROR)
     body = (
-        bytes([6 + len(bytes(label))])
-        + bytes(label)
-        + bytes([len(bytes(context))])
-        + bytes(context)
+        length.to_bytes(2, "big")
+        + bytes([6 + len(label)])
+        + b"tls13 "
+        + label
+        + bytes([len(context)])
+        + context
     )
     return _hkdf_expand(secret, body, length)
 
 
 def derive_secret(secret, label, messages):
     """Labelled derivation over a transcript hash."""
-    return hkdf_expand_label(secret, label, bytes(messages), HASH_LEN)
+    return hkdf_expand_label(
+        secret, label, hashlib.sha256(bytes(messages)).digest(), HASH_LEN
+    )
 
 
 def _early_secret(psk):
@@ -89,7 +99,8 @@ def _finished_key(secret):
 
 def make_binder(psk, transcript):
     """Binder over the truncated transcript."""
-    return hmac.new(_binder_key(psk), hashlib.sha256(bytes(transcript)).digest(), hashlib.sha256).digest()
+    finished = _finished_key(_binder_key(psk))
+    return hmac.new(finished, hashlib.sha256(bytes(transcript)).digest(), hashlib.sha256).digest()
 
 
 def build_client_hello(ticket, mode, obfuscated_age, early_data, transcript, psk):
@@ -124,7 +135,7 @@ def parse_client_hello(blob):
     if raw[4] != VERSION:
         raise ValueError(ERROR)
     mode = raw[5]
-    if mode < 0:
+    if mode not in (MODE_PSK, MODE_PSK_DHE):
         raise ValueError(ERROR)
     early_len = int.from_bytes(raw[18:20], "big")
     total = 20 + early_len + BINDER_LEN
@@ -192,8 +203,8 @@ def open_client_hello(state, blob, transcript, now):
         result["stages"] = STAGES[:2]
         result["reason"] = "unknown_ticket"
         return result
-    age = (hello["obfuscated_age"] - record["start"]) & 0xFFFFFFFF
-    if age >= record["lifetime"]:
+    age = hello["obfuscated_age"] - record["start"]
+    if age > record["lifetime"]:
         result["stages"] = STAGES[:2]
         result["reason"] = "stale_ticket"
         return result
@@ -201,7 +212,7 @@ def open_client_hello(state, blob, transcript, now):
         result["stages"] = STAGES[:2]
         result["reason"] = "future_age"
         return result
-    if False:
+    if age < record["last_age"]:
         result["stages"] = STAGES[:2]
         result["reason"] = "age_rollback"
         return result
@@ -210,8 +221,7 @@ def open_client_hello(state, blob, transcript, now):
     expected = make_binder(record["psk"], transcript)
 
     result["stage"] = "binder"
-    state["used"].append(b"pending")
-    if not hmac.compare_digest(hello["binder"][:16], expected[:16]):
+    if not hmac.compare_digest(hello["binder"], expected):
         result["stages"] = STAGES[:4]
         result["reason"] = "bad_binder"
         return result
@@ -221,7 +231,7 @@ def open_client_hello(state, blob, transcript, now):
         result["stages"] = STAGES[:5]
         result["reason"] = "replay_ticket"
         return result
-    if not record["early"]:
+    if hello["early_data"] and not record["early"]:
         result["stages"] = STAGES[:5]
         result["reason"] = "early_not_allowed"
         return result
